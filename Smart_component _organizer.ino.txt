@@ -1,0 +1,677 @@
+/*
+ * ============================================================
+ *  SMART COMPONENT SEGREGATION SYSTEM  (ESP32)
+ * ============================================================
+ *  Libraries required (Arduino IDE 1.8.19 -> Sketch > Include Library > Manage Libraries):
+ *    1. MFRC522                  by GithubCommunity (Miguel Balboa)
+ *    2. LiquidCrystal_I2C        by Frank de Brabander
+ *    3. ESP32Servo               by Kevin Harrington / John K. Bennett
+ *  Built in with ESP32 core: WiFi.h, WebServer.h, SPI.h, Wire.h
+ *
+ *  Board: "ESP32 Dev Module"   (Tools > Board > ESP32 Arduino)
+ *
+ *  ------------------------- WIRING ---------------------------
+ *  RFID RC522 (SPI, VSPI)          ESP32
+ *    SDA (SS)  ------------------- GPIO 5
+ *    SCK       ------------------- GPIO 18
+ *    MOSI      ------------------- GPIO 23
+ *    MISO      ------------------- GPIO 19
+ *    RST       ------------------- GPIO 27
+ *    3.3V      ------------------- 3V3   (NOT 5V!)
+ *    GND       ------------------- GND
+ *    IRQ       ------------------- not connected
+ *
+ *  16x2 I2C LCD                    ESP32
+ *    SDA       ------------------- GPIO 21
+ *    SCL       ------------------- GPIO 22
+ *    VCC       ------------------- 5V (VIN)
+ *    GND       ------------------- GND
+ *
+ *  Servo 1 (Resistor box)   signal -> GPIO 13
+ *  Servo 2 (LED box)        signal -> GPIO 14
+ *  Servo 3 (Capacitor box)  signal -> GPIO 25
+ *    Servo VCC (red)   -> 5V (VIN)   (use external 5V supply if servos jitter,
+ *                                     and join its GND with ESP32 GND)
+ *    Servo GND (brown) -> GND
+ *
+ *  RESET push button
+ *    One leg -> GPIO 4
+ *    Other leg -> GND      (internal pull-up used, no resistor needed)
+ *
+ *  ------------------------- USAGE ----------------------------
+ *  1. Set WIFI_SSID / WIFI_PASS below.
+ *  2. Upload, open Serial Monitor at 115200 baud.
+ *  3. Scan each RFID card; the Serial Monitor prints its UID.
+ *  4. Copy those UIDs into the CARD_UID arrays below and re-upload.
+ *  5. Open the IP shown on the LCD / Serial Monitor in a browser.
+ *  6. If the Wi-Fi connection fails, the ESP32 starts its own
+ *     hotspot "SmartSorter" (password 12345678) -> http://192.168.4.1
+ * ============================================================
+ */
+
+#include <WiFi.h>
+#include <WebServer.h>
+#include <SPI.h>
+#include <Wire.h>
+#include <MFRC522.h>
+#include <LiquidCrystal_I2C.h>
+#include <ESP32Servo.h>
+
+// ===================== WIFI SETTINGS ========================
+const char* WIFI_SSID = "YOUR_WIFI_NAME";
+const char* WIFI_PASS = "YOUR_WIFI_PASSWORD";
+
+const char* AP_SSID = "SmartSorter";      // fallback hotspot
+const char* AP_PASS = "12345678";
+
+// ===================== PIN DEFINITIONS ======================
+#define RFID_SS_PIN     5
+#define RFID_RST_PIN    27
+// SPI: SCK=18, MISO=19, MOSI=23 (default VSPI pins)
+
+#define LCD_SDA_PIN     21
+#define LCD_SCL_PIN     22
+#define LCD_I2C_ADDR    0x27     // try 0x3F if the LCD stays blank
+
+#define SERVO1_PIN      13       // Resistor box
+#define SERVO2_PIN      14       // LED box
+#define SERVO3_PIN      25       // Capacitor box
+
+#define RESET_BTN_PIN   4        // Push button to GND
+
+// ===================== SERVO SETTINGS =======================
+#define SERVO_CLOSED_ANGLE   0
+#define SERVO_OPEN_ANGLE     90
+
+// ===================== RFID CARD UIDs =======================
+// Replace with YOUR card UIDs (printed on Serial Monitor when scanned).
+// Each UID here is 4 bytes. Change CARD_UID_LEN if your cards use 7 bytes.
+#define CARD_UID_LEN 4
+const byte CARD_UID_RESISTOR[CARD_UID_LEN]  = {0xDE, 0xAD, 0xBE, 0xEF};  // Card 1
+const byte CARD_UID_LED[CARD_UID_LEN]       = {0x11, 0x22, 0x33, 0x44};  // Card 2
+const byte CARD_UID_CAPACITOR[CARD_UID_LEN] = {0xAA, 0xBB, 0xCC, 0xDD};  // Card 3
+
+// ===================== TIMING (ms) ==========================
+const unsigned long SCAN_COOLDOWN_MS   = 1500;  // ignore any card scan during this time after a valid one
+const unsigned long SAME_CARD_LOCK_MS  = 3000;  // same card held on reader is ignored this long
+const unsigned long DEBOUNCE_MS        = 50;
+const unsigned long MESSAGE_HOLD_MS    = 2500;  // time for "UNKNOWN CARD" style messages
+const unsigned long SERVO_STEP_MS      = 12;    // smooth servo sweep speed
+const unsigned long RFID_POLL_MS       = 80;
+const unsigned long WIFI_TIMEOUT_MS    = 15000;
+
+// ===================== OBJECTS ==============================
+MFRC522 rfid(RFID_SS_PIN, RFID_RST_PIN);
+LiquidCrystal_I2C lcd(LCD_I2C_ADDR, 16, 2);
+WebServer server(80);
+Servo servos[3];
+
+const uint8_t SERVO_PINS[3] = {SERVO1_PIN, SERVO2_PIN, SERVO3_PIN};
+const char* COMP_NAMES[3]   = {"RESISTOR", "LED", "CAPACITOR"};
+
+// ===================== STATE VARIABLES ======================
+bool boxOpen[3]        = {false, false, false};
+int  servoCurrent[3]   = {0, 0, 0};
+int  servoTarget[3]    = {0, 0, 0};
+
+int  lastDetected      = -1;          // -1 none, 0..2 component index
+String lastUID         = "--";
+unsigned long scanCount = 0;
+unsigned long resetCount = 0;
+bool resetFlag         = false;       // true right after reset, until next scan
+String activityText    = "Waiting for RFID card";
+bool apMode            = false;
+
+unsigned long lastScanAccepted = 0;
+unsigned long lastRfidPoll     = 0;
+unsigned long lastServoStep    = 0;
+unsigned long messageUntil     = 0;
+bool          messageActive    = false;
+
+String lastCardKey     = "";
+unsigned long lastCardKeyTime = 0;
+
+// Button debounce
+bool btnStable     = HIGH;
+bool btnLastRead   = HIGH;
+unsigned long btnLastChange = 0;
+
+// ===================== HTML PAGE ============================
+const char INDEX_HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Smart Component Sorter</title>
+<style>
+:root{
+  --bg1:#0b1020; --bg2:#141b34; --card:#1a2342; --card2:#222d55;
+  --text:#e8ecff; --muted:#8e9bc9; --open:#22e08a; --closed:#ff5c7a;
+  --accent:#5b8cff; --warn:#ffb84d;
+}
+*{box-sizing:border-box;margin:0;padding:0;font-family:"Segoe UI",Roboto,Arial,sans-serif}
+body{
+  min-height:100vh;color:var(--text);
+  background:radial-gradient(circle at 20% 0%,#1d2a5c 0%,var(--bg1) 45%,#070a16 100%);
+  padding:20px;
+}
+.wrap{max-width:1000px;margin:0 auto}
+header{
+  display:flex;flex-wrap:wrap;gap:14px;align-items:center;justify-content:space-between;
+  margin-bottom:22px;
+}
+h1{font-size:1.6rem;letter-spacing:.5px}
+h1 span{color:var(--accent)}
+.sub{color:var(--muted);font-size:.9rem;margin-top:4px}
+.status{
+  display:flex;align-items:center;gap:10px;padding:10px 18px;border-radius:40px;
+  background:var(--card);border:1px solid #2c3a6e;font-weight:600;
+}
+.dot{width:12px;height:12px;border-radius:50%;background:var(--open);
+  box-shadow:0 0 0 0 rgba(34,224,138,.7);animation:pulse 1.8s infinite}
+.dot.off{background:var(--closed);animation:none;box-shadow:none}
+@keyframes pulse{
+  0%{box-shadow:0 0 0 0 rgba(34,224,138,.6)}
+  70%{box-shadow:0 0 0 12px rgba(34,224,138,0)}
+  100%{box-shadow:0 0 0 0 rgba(34,224,138,0)}
+}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:18px}
+.card{
+  background:linear-gradient(160deg,var(--card),var(--card2));
+  border:1px solid #2c3a6e;border-radius:20px;padding:22px;
+  transition:transform .25s,box-shadow .25s,border-color .25s;position:relative;overflow:hidden;
+}
+.card:hover{transform:translateY(-3px)}
+.card.open{border-color:var(--open);box-shadow:0 0 28px rgba(34,224,138,.25)}
+.card.closed{border-color:#3a2a4a}
+.card .icon{font-size:2.4rem;margin-bottom:8px}
+.card h2{font-size:1.1rem;letter-spacing:1px;margin-bottom:12px}
+.badge{
+  display:inline-block;padding:7px 18px;border-radius:30px;font-weight:700;font-size:.95rem;
+  letter-spacing:1px;
+}
+.badge.open{background:rgba(34,224,138,.15);color:var(--open);border:1px solid var(--open)}
+.badge.closed{background:rgba(255,92,122,.12);color:var(--closed);border:1px solid var(--closed)}
+.lid{
+  margin-top:16px;height:8px;border-radius:6px;background:#0d1330;overflow:hidden;
+}
+.lid i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--accent),var(--open));
+  transition:width .6s ease}
+.panel{
+  margin-top:18px;display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:18px;
+}
+.box{
+  background:var(--card);border:1px solid #2c3a6e;border-radius:20px;padding:20px;
+}
+.box h3{font-size:.85rem;color:var(--muted);letter-spacing:1.5px;margin-bottom:12px}
+.row{display:flex;justify-content:space-between;padding:9px 0;border-bottom:1px dashed #2c3a6e}
+.row:last-child{border-bottom:none}
+.row .k{color:var(--muted)}
+.row .v{font-weight:600;text-align:right}
+.big{font-size:1.5rem;font-weight:800;color:var(--accent);margin-bottom:6px}
+.reset-on{color:var(--warn)}
+.log{max-height:170px;overflow:auto;font-size:.85rem}
+.log div{padding:6px 0;border-bottom:1px dashed #2c3a6e;color:var(--muted)}
+.log div b{color:var(--text)}
+footer{margin-top:22px;text-align:center;color:var(--muted);font-size:.8rem}
+.conn{font-size:.8rem;color:var(--muted)}
+@media(max-width:520px){h1{font-size:1.25rem}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>&#9881; SMART <span>COMPONENT</span> SORTER</h1>
+      <div class="sub">ESP32 RFID Segregation Dashboard</div>
+    </div>
+    <div class="status"><div class="dot" id="dot"></div>
+      <div>SYSTEM: <span id="sys">CONNECTING</span></div></div>
+  </header>
+
+  <div class="grid">
+    <div class="card closed" id="c0">
+      <div class="icon">&#128297;</div>
+      <h2>RESISTOR BOX</h2>
+      <span class="badge closed" id="b0">CLOSED</span>
+      <div class="lid"><i id="l0"></i></div>
+    </div>
+    <div class="card closed" id="c1">
+      <div class="icon">&#128161;</div>
+      <h2>LED BOX</h2>
+      <span class="badge closed" id="b1">CLOSED</span>
+      <div class="lid"><i id="l1"></i></div>
+    </div>
+    <div class="card closed" id="c2">
+      <div class="icon">&#9889;</div>
+      <h2>CAPACITOR BOX</h2>
+      <span class="badge closed" id="b2">CLOSED</span>
+      <div class="lid"><i id="l2"></i></div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="box">
+      <h3>RFID SCAN ACTIVITY</h3>
+      <div class="big" id="last">NONE</div>
+      <div class="row"><span class="k">Last Detected</span><span class="v" id="lastTxt">--</span></div>
+      <div class="row"><span class="k">Card UID</span><span class="v" id="uid">--</span></div>
+      <div class="row"><span class="k">Total Scans</span><span class="v" id="scans">0</span></div>
+      <div class="row"><span class="k">Activity</span><span class="v" id="act">--</span></div>
+    </div>
+    <div class="box">
+      <h3>RESET STATUS</h3>
+      <div class="big" id="rst">NOT PRESSED</div>
+      <div class="row"><span class="k">Reset Count</span><span class="v" id="rcount">0</span></div>
+      <div class="row"><span class="k">Boxes Open</span><span class="v" id="nopen">0 / 3</span></div>
+      <div class="row"><span class="k">Uptime</span><span class="v" id="up">0 s</span></div>
+      <div class="row"><span class="k">Network</span><span class="v" id="net">--</span></div>
+    </div>
+  </div>
+
+  <div class="box" style="margin-top:18px">
+    <h3>EVENT LOG</h3>
+    <div class="log" id="log"></div>
+  </div>
+
+  <footer><span class="conn" id="conn">Live updates every 1 second</span></footer>
+</div>
+
+<script>
+var prev = null;
+var logEl = document.getElementById('log');
+function $(id){return document.getElementById(id);}
+function addLog(t){
+  var d=document.createElement('div');
+  var n=new Date();
+  d.innerHTML='<b>'+n.toLocaleTimeString()+'</b> &nbsp;'+t;
+  logEl.insertBefore(d,logEl.firstChild);
+  while(logEl.children.length>30){logEl.removeChild(logEl.lastChild);}
+}
+function render(s){
+  var names=['RESISTOR','LED','CAPACITOR'];
+  var open=0;
+  for(var i=0;i<3;i++){
+    var o=s.box[i]===1;
+    if(o)open++;
+    $('c'+i).className='card '+(o?'open':'closed');
+    $('b'+i).className='badge '+(o?'open':'closed');
+    $('b'+i).textContent=o?'OPEN':'CLOSED';
+    $('l'+i).style.width=o?'100%':'0';
+    if(prev && prev.box[i]!==s.box[i]){
+      addLog(names[i]+' BOX: '+(o?'OPEN':'CLOSED'));
+    }
+  }
+  $('sys').textContent=s.status;
+  $('dot').className='dot'+(s.status==='READY'||s.status==='ACTIVE'?'':' off');
+  $('last').textContent=s.last;
+  $('lastTxt').textContent=s.last==='NONE'?'--':s.last+' DETECTED';
+  $('uid').textContent=s.uid;
+  $('scans').textContent=s.scans;
+  $('act').textContent=s.activity;
+  $('rst').textContent=s.reset?'RESET DONE':'NOT PRESSED';
+  $('rst').className='big'+(s.reset?' reset-on':'');
+  $('rcount').textContent=s.resets;
+  $('nopen').textContent=open+' / 3';
+  $('up').textContent=s.uptime+' s';
+  $('net').textContent=s.net;
+  if(prev && prev.scans!==s.scans){addLog('RFID scan: <b>'+s.last+'</b> ('+s.uid+')');}
+  if(prev && prev.resets!==s.resets){addLog('RESET pressed - all boxes closed');}
+  prev=s;
+}
+function poll(){
+  var x=new XMLHttpRequest();
+  x.open('GET','/status',true);
+  x.timeout=2500;
+  x.onload=function(){
+    if(x.status===200){
+      try{render(JSON.parse(x.responseText));$('conn').textContent='Connected - live updates every 1 second';}
+      catch(e){}
+    }
+  };
+  x.onerror=x.ontimeout=function(){
+    $('conn').textContent='Connection lost - retrying...';
+    $('sys').textContent='OFFLINE';$('dot').className='dot off';
+  };
+  x.send();
+}
+poll();
+setInterval(poll,1000);
+</script>
+</body>
+</html>
+)rawliteral";
+
+// ===================== HELPER FUNCTIONS =====================
+
+String uidToString(const MFRC522::Uid &uid) {
+  String s = "";
+  for (byte i = 0; i < uid.size; i++) {
+    if (uid.uidByte[i] < 0x10) s += "0";
+    s += String(uid.uidByte[i], HEX);
+    if (i < uid.size - 1) s += ":";
+  }
+  s.toUpperCase();
+  return s;
+}
+
+bool uidMatches(const MFRC522::Uid &uid, const byte *ref) {
+  if (uid.size != CARD_UID_LEN) return false;
+  for (byte i = 0; i < CARD_UID_LEN; i++) {
+    if (uid.uidByte[i] != ref[i]) return false;
+  }
+  return true;
+}
+
+// Return 0,1,2 for known cards, -1 for unknown
+int identifyCard(const MFRC522::Uid &uid) {
+  if (uidMatches(uid, CARD_UID_RESISTOR))  return 0;
+  if (uidMatches(uid, CARD_UID_LED))       return 1;
+  if (uidMatches(uid, CARD_UID_CAPACITOR)) return 2;
+  return -1;
+}
+
+// ===================== LCD FUNCTIONS ========================
+
+void lcdShow(const char* line1, const char* line2) {
+  char buf[17];
+  lcd.clear();
+  snprintf(buf, sizeof(buf), "%-16s", line1);
+  lcd.setCursor(0, 0);
+  lcd.print(buf);
+  snprintf(buf, sizeof(buf), "%-16s", line2);
+  lcd.setCursor(0, 1);
+  lcd.print(buf);
+}
+
+void lcdHome() {
+  lcdShow("SMART COMPONENT", "TAP RFID CARD");
+}
+
+// Splash line must read "SMART COMPONENT SORTER" (22 chars) -> scroll in two parts
+void lcdSplash() {
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("SMART COMPONENT ");
+  lcd.setCursor(0, 1);
+  lcd.print("SORTER          ");
+}
+
+// Initial screen as required: line1 "SMART COMPONENT SORTER" is longer than 16
+// chars, so it is shown as "SMART COMPONENT" / "SORTER" briefly on boot,
+// then the idle screen shows the title and "TAP RFID CARD".
+void lcdIdle() {
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("SMART COMP SORT ");
+  lcd.setCursor(0, 1);
+  lcd.print("TAP RFID CARD   ");
+}
+
+// ===================== SERVO FUNCTIONS ======================
+
+void setServoTarget(int idx, int angle) {
+  servoTarget[idx] = angle;
+}
+
+void openBox(int idx) {
+  boxOpen[idx] = true;
+  setServoTarget(idx, SERVO_OPEN_ANGLE);
+}
+
+void closeAllBoxes() {
+  for (int i = 0; i < 3; i++) {
+    boxOpen[i] = false;
+    setServoTarget(i, SERVO_CLOSED_ANGLE);
+  }
+}
+
+// Non-blocking smooth sweep: moves each servo 3 degrees per step
+void updateServos() {
+  unsigned long now = millis();
+  if (now - lastServoStep < SERVO_STEP_MS) return;
+  lastServoStep = now;
+
+  for (int i = 0; i < 3; i++) {
+    if (servoCurrent[i] != servoTarget[i]) {
+      int diff = servoTarget[i] - servoCurrent[i];
+      int step = (abs(diff) > 3) ? 3 : abs(diff);
+      servoCurrent[i] += (diff > 0) ? step : -step;
+      servos[i].write(servoCurrent[i]);
+    }
+  }
+}
+
+// ===================== WEB HANDLERS =========================
+
+void handleRoot() {
+  server.sendHeader("Cache-Control", "no-cache");
+  server.send_P(200, "text/html", INDEX_HTML);
+}
+
+void handleStatus() {
+  int openCount = 0;
+  for (int i = 0; i < 3; i++) if (boxOpen[i]) openCount++;
+
+  String sysStatus = "READY";
+  if (openCount > 0 || scanCount > 0) sysStatus = "ACTIVE";
+  if (openCount == 0) sysStatus = "READY";
+  else sysStatus = "ACTIVE";
+
+  String json = "{";
+  json += "\"status\":\"" + sysStatus + "\",";
+  json += "\"box\":[";
+  json += String(boxOpen[0] ? 1 : 0) + ",";
+  json += String(boxOpen[1] ? 1 : 0) + ",";
+  json += String(boxOpen[2] ? 1 : 0) + "],";
+  json += "\"last\":\"" + String(lastDetected >= 0 ? COMP_NAMES[lastDetected] : "NONE") + "\",";
+  json += "\"uid\":\"" + lastUID + "\",";
+  json += "\"scans\":" + String(scanCount) + ",";
+  json += "\"activity\":\"" + activityText + "\",";
+  json += "\"reset\":" + String(resetFlag ? "true" : "false") + ",";
+  json += "\"resets\":" + String(resetCount) + ",";
+  json += "\"uptime\":" + String(millis() / 1000) + ",";
+  json += "\"net\":\"" + String(apMode ? "Hotspot " : "WiFi ") +
+          (apMode ? WiFi.softAPIP().toString() : WiFi.localIP().toString()) + "\"";
+  json += "}";
+
+  server.sendHeader("Cache-Control", "no-cache");
+  server.send(200, "application/json", json);
+}
+
+void handleNotFound() {
+  server.send(404, "text/plain", "Not found");
+}
+
+// ===================== WIFI SETUP ===========================
+
+void startWiFi() {
+  lcdShow("Connecting WiFi", WIFI_SSID);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+
+  unsigned long start = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - start < WIFI_TIMEOUT_MS) {
+    delay(250);
+    Serial.print(".");
+  }
+  Serial.println();
+
+  if (WiFi.status() == WL_CONNECTED) {
+    apMode = false;
+    Serial.print("WiFi connected. IP: ");
+    Serial.println(WiFi.localIP());
+    lcdShow("Dashboard IP:", WiFi.localIP().toString().c_str());
+  } else {
+    apMode = true;
+    WiFi.mode(WIFI_AP);
+    WiFi.softAP(AP_SSID, AP_PASS);
+    Serial.print("WiFi failed. Hotspot started. IP: ");
+    Serial.println(WiFi.softAPIP());
+    lcdShow("Hotspot SmartSorter", WiFi.softAPIP().toString().c_str());
+  }
+  delay(2500);   // only during boot
+}
+
+// ===================== RESET HANDLING =======================
+
+void doReset() {
+  closeAllBoxes();
+  resetFlag    = true;
+  resetCount++;
+  activityText = "System reset - boxes closed";
+  messageActive = false;
+  lastCardKey  = "";
+  lastScanAccepted = millis();
+  lcdIdle();
+  Serial.println("RESET pressed: all servos -> 0, boxes CLOSED");
+}
+
+void checkResetButton() {
+  bool reading = digitalRead(RESET_BTN_PIN);
+  unsigned long now = millis();
+
+  if (reading != btnLastRead) {
+    btnLastChange = now;
+    btnLastRead = reading;
+  }
+  if ((now - btnLastChange) > DEBOUNCE_MS && reading != btnStable) {
+    btnStable = reading;
+    if (btnStable == LOW) {       // pressed (active LOW)
+      doReset();
+    }
+  }
+}
+
+// ===================== RFID HANDLING ========================
+
+void handleRfid() {
+  unsigned long now = millis();
+  if (now - lastRfidPoll < RFID_POLL_MS) return;
+  lastRfidPoll = now;
+
+  if (!rfid.PICC_IsNewCardPresent()) return;
+  if (!rfid.PICC_ReadCardSerial())   return;
+
+  String uidStr = uidToString(rfid.uid);
+  int idx = identifyCard(rfid.uid);
+
+  // Always print UID to help users copy the values
+  Serial.print("Card scanned, UID: ");
+  Serial.println(uidStr);
+
+  // ---- Anti-repeat protection ----
+  bool globalCooldown = (now - lastScanAccepted) < SCAN_COOLDOWN_MS;
+  bool sameCardLock   = (uidStr == lastCardKey) && ((now - lastCardKeyTime) < SAME_CARD_LOCK_MS);
+
+  lastCardKey = uidStr;           // refresh while card stays on reader
+  lastCardKeyTime = now;
+
+  rfid.PICC_HaltA();
+  rfid.PCD_StopCrypto1();
+
+  if (globalCooldown || sameCardLock) {
+    return;                       // ignore repeated reads
+  }
+
+  lastScanAccepted = now;
+  lastUID = uidStr;
+  scanCount++;
+
+  if (idx < 0) {
+    lastDetected = -1;
+    activityText = "Unknown card scanned";
+    lcdShow("UNKNOWN CARD", uidStr.c_str());
+    messageActive = true;
+    messageUntil = now + MESSAGE_HOLD_MS;
+    Serial.println("Unknown card.");
+    return;
+  }
+
+  // Known card -> open that box
+  lastDetected = idx;
+  resetFlag = false;
+  openBox(idx);
+  activityText = String(COMP_NAMES[idx]) + " card scanned";
+
+  char line1[17];
+  snprintf(line1, sizeof(line1), "%s DETECTED", COMP_NAMES[idx]);
+  lcdShow(line1, "BOX OPENING...");
+  messageActive = false;          // detection message stays until reset
+
+  Serial.print(COMP_NAMES[idx]);
+  Serial.println(" detected -> box OPEN");
+}
+
+// Return LCD to idle after "UNKNOWN CARD" message times out
+void updateLcdMessageTimeout() {
+  if (messageActive && (long)(millis() - messageUntil) >= 0) {
+    messageActive = false;
+    bool anyOpen = boxOpen[0] || boxOpen[1] || boxOpen[2];
+    if (anyOpen && lastDetected >= 0) {
+      char line1[17];
+      snprintf(line1, sizeof(line1), "%s DETECTED", COMP_NAMES[lastDetected]);
+      lcdShow(line1, "PRESS RESET");
+    } else {
+      lcdIdle();
+    }
+  }
+}
+
+// ===================== SETUP ================================
+
+void setup() {
+  Serial.begin(115200);
+  delay(200);
+  Serial.println();
+  Serial.println("=== Smart Component Segregation System ===");
+
+  pinMode(RESET_BTN_PIN, INPUT_PULLUP);
+
+  // LCD
+  Wire.begin(LCD_SDA_PIN, LCD_SCL_PIN);
+  lcd.begin();
+  lcd.backlight();
+  lcdSplash();
+
+  // Servos
+  ESP32PWM::allocateTimer(0);
+  ESP32PWM::allocateTimer(1);
+  ESP32PWM::allocateTimer(2);
+  for (int i = 0; i < 3; i++) {
+    servos[i].setPeriodHertz(50);
+    servos[i].attach(SERVO_PINS[i], 500, 2400);
+    servos[i].write(SERVO_CLOSED_ANGLE);
+    servoCurrent[i] = SERVO_CLOSED_ANGLE;
+    servoTarget[i]  = SERVO_CLOSED_ANGLE;
+  }
+
+  // RFID
+  SPI.begin();                    // SCK18, MISO19, MOSI23, SS5 (default VSPI)
+  rfid.PCD_Init();
+  delay(50);
+  rfid.PCD_DumpVersionToSerial();
+
+  // WiFi + web server
+  startWiFi();
+
+  server.on("/", HTTP_GET, handleRoot);
+  server.on("/status", HTTP_GET, handleStatus);
+  server.onNotFound(handleNotFound);
+  server.begin();
+  Serial.println("Web server started.");
+
+  lcdIdle();
+  Serial.println("System ready. Tap an RFID card.");
+}
+
+// ===================== LOOP =================================
+
+void loop() {
+  server.handleClient();       // web dashboard
+  checkResetButton();          // reset button (debounced)
+  handleRfid();                // RFID polling (non-blocking)
+  updateServos();              // smooth servo movement
+  updateLcdMessageTimeout();   // return LCD after temporary messages
+}
